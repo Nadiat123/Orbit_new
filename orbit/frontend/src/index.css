@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+/*
+  ORBIT visual system
+  - Quiet, instrument-like chrome so the floor plan and signal map carry the colour.
+  - Ink-blue structure, survey-teal for interaction, amber reserved for DEMO data,
+    indigo for real DEVICE data. The heatmap ramp (lib/colormap.js) is the only
+    saturated colour field in the app.
+*/
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  --color-ink: #17324d; /* brand, primary text on light */
+  --color-ink-2: #2b4560;
+  --color-text: #1d2733;
+  --color-muted: #5a6776;
+  --color-faint: #8592a0;
+
+  --color-surface: #ffffff;
+  --color-panel: #f6f8fa;
+  --color-canvas: #e7ebef; /* behind the floor plan */
+  --color-line: #dde3e9;
+  --color-line-strong: #c6cfd8;
+
+  --color-teal: #0f7d86; /* interactive accent */
+  --color-teal-strong: #0a646c;
+  --color-teal-soft: #e3f3f4;
+
+  --color-demo: #8a5300;
+  --color-demo-soft: #fff3dc;
+  --color-demo-line: #f0cf8e;
+
+  --color-device: #3d48b8;
+  --color-device-soft: #eceefe;
+
+  --color-danger: #b42335;
+  --color-danger-soft: #fdecee;
+
+  --radius-control: 6px;
+  --radius-panel: 10px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-panel text-text font-sans antialiased;
+    font-feature-settings: "tnum" 1;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-teal);
+    outline-offset: 2px;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+@layer components {
+  .num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+  .field {
+    @apply w-full rounded-[var(--radius-control)] border border-line-strong bg-surface px-2.5 py-1.5 text-[14px] text-text placeholder:text-faint;
+  }
+  .field:focus {
+    @apply border-teal outline-none ring-2 ring-teal/20;
+  }
+  .label {
+    @apply mb-1 block text-[12.5px] font-medium text-muted;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}

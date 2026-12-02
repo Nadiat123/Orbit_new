@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "session_id": "REPLACE_WITH_SESSION_ID",
+  "assignment": { "capture_id": "REPLACE_WITH_CAPTURE_ID" },
+  "source": "device",
+  "device": { "device_id": "orbit-esp32-01", "firmware": "0.3.1", "uptime_ms": 734512 },
+  "readings": [
+    {
+      "measurement_id": "orbit-esp32-01-000123-0",
+      "ssid": "Campus-WiFi",
+      "bssid": "A4:5E:60:12:34:56",
+      "band": "2.4GHz",
+      "channel": 6,
+      "frequency_mhz": 2437,
+      "rssi_dbm": -61.4,
+      "rssi_sample_count": 10,
+      "noise_dbm": null,
+      "snr_db": null,
+      "noise_validated": false
+    },
+    {
+      "measurement_id": "orbit-esp32-01-000123-1",
+      "ssid": "Campus-WiFi",
+      "bssid": "A4:5E:60:12:34:7A",
+      "band": "2.4GHz",
+      "channel": 11,
+      "rssi_dbm": -74.0,
+      "rssi_sample_count": 10
+    }
+  ]
+}

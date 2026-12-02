@@ -1,0 +1,1110 @@
+# ORBIT ESP32-C5 MicroPython prototype
+
+from machine import Pin, SoftSPI
+import network, time, framebuf, gc, os, math
+
+try:
+    import requests
+except ImportError:
+    import urequests as requests
+
+
+# ======================================
+# WIFI AND SERVER SETTINGS
+# ======================================
+
+SSID = 'RIT-STUDENT'
+PASSWORD = 'RitStd@123'
+API = 'http://192.168.223.183:8001'
+TOKEN = 'orbit-local-demo-change-me'
+
+W, H = 480, 320
+MH = 300
+
+AUTO_SYNC_MS = 5000
+
+
+# ======================================
+# DISPLAY AND TOUCH PINS
+# ======================================
+
+cs = Pin(8, Pin.OUT, value=1)
+dc = Pin(24, Pin.OUT)
+rst = Pin(5, Pin.OUT)
+
+tcs = Pin(4, Pin.OUT, value=1)
+irq = Pin(1, Pin.IN, Pin.PULL_UP)
+
+spi = SoftSPI(
+    baudrate=10000000,
+    polarity=0,
+    phase=0,
+    sck=Pin(10),
+    mosi=Pin(23),
+    miso=Pin(9)
+)
+
+wlan = network.WLAN(network.STA_IF)
+
+
+# ======================================
+# DISPLAY DRIVER
+# ======================================
+
+def cmd(c, data=None):
+
+    tcs.value(1)
+    cs.value(0)
+    dc.value(0)
+
+    spi.write(bytes((c,)))
+
+    if data:
+        dc.value(1)
+        spi.write(data)
+
+    cs.value(1)
+
+
+def init_display():
+
+    rst.value(0)
+    time.sleep_ms(30)
+
+    rst.value(1)
+    time.sleep_ms(150)
+
+    cmd(0x01)
+    time.sleep_ms(150)
+
+    cmd(0x11)
+    time.sleep_ms(150)
+
+    cmd(0x3A, b'\x66')
+    cmd(0x36, b'\x28')
+
+    cmd(0x29)
+    time.sleep_ms(100)
+
+
+# ======================================
+# FRAMEBUFFER AND MAP CACHE
+# ======================================
+
+background = bytearray(W * MH * 2)
+canvas = bytearray(W * H * 2)
+
+fb = framebuf.FrameBuffer(
+    canvas, W, H, framebuf.RGB565
+)
+
+row = bytearray(W * 3)
+
+BLUE = 0x2D7F
+RED = 0xF800
+GRAY = 0xBDF7
+WHITE = 0xFFFF
+BLACK = 0
+
+
+def flush(y0=0, y1=H-1):
+
+    cmd(0x2A, bytes((0, 0, 1, 223)))
+
+    cmd(
+        0x2B,
+        bytes((
+            y0 >> 8,
+            y0 & 255,
+            y1 >> 8,
+            y1 & 255
+        ))
+    )
+
+    cmd(0x2C)
+
+    dc.value(1)
+    cs.value(0)
+
+    try:
+
+        for y in range(y0, y1+1):
+
+            j = y * W * 2
+
+            for x in range(W):
+
+                v = canvas[j] | (canvas[j+1] << 8)
+                j += 2
+
+                k = x * 3
+
+                r = (v >> 11) & 31
+                g = (v >> 5) & 63
+                b = v & 31
+
+                row[k] = (r << 3) | (r >> 2)
+                row[k+1] = (g << 2) | (g >> 4)
+                row[k+2] = (b << 3) | (b >> 2)
+
+            spi.write(row)
+
+    finally:
+
+        cs.value(1)
+
+
+# ======================================
+# TOUCHSCREEN
+# ======================================
+
+def touch_raw(command):
+
+    cs.value(1)
+    tcs.value(0)
+
+    spi.init(
+        baudrate=200000,
+        polarity=0,
+        phase=0
+    )
+
+    try:
+
+        spi.write(bytes((command,)))
+
+        b = spi.read(2, 0)
+
+        return ((b[0] << 8) | b[1]) >> 3 & 4095
+
+    finally:
+
+        tcs.value(1)
+
+        spi.init(
+            baudrate=10000000,
+            polarity=0,
+            phase=0
+        )
+
+
+def touch():
+
+    if irq.value():
+        return None
+
+    x = touch_raw(0xD0)
+    y = touch_raw(0x90)
+
+    if min(x, y) < 150:
+        return None
+
+    return (
+        max(0, min(479, 25 + (3774-y)*430//3519)),
+        max(0, min(319, 25 + (3750-x)*270//3115))
+    )
+
+
+# ======================================
+# SURVEY STATE
+# ======================================
+
+session = None
+points = []
+selected = None
+ready = False
+
+map_revision = None
+map_cached = False
+
+last_auto_sync = time.ticks_ms()
+
+
+# ======================================
+# STATUS BAR
+# ======================================
+
+def status(s):
+
+    print(s)
+
+    fb.fill_rect(0, 300, 480, 20, BLACK)
+
+    fb.text(s[:34], 3, 306, WHITE)
+
+    fb.fill_rect(282, 301, 73, 18, BLUE)
+    fb.text('SYNC', 302, 306, WHITE)
+
+    fb.fill_rect(360, 301, 119, 18, BLUE)
+    fb.text('CAPTURE', 389, 306, WHITE)
+
+    flush(300, 319)
+
+
+# ======================================
+# WIFI CONNECTION
+# ======================================
+
+def connect():
+
+    wlan.active(True)
+
+    if not wlan.isconnected():
+
+        wlan.connect(SSID, PASSWORD)
+
+        for _ in range(60):
+
+            if wlan.isconnected():
+                break
+
+            time.sleep_ms(500)
+
+    if not wlan.isconnected():
+
+        raise RuntimeError('Wi-Fi connection failed')
+
+    print(wlan.ifconfig())
+
+
+# ======================================
+# API REQUESTS
+# ======================================
+
+def get_json(path):
+
+    r = requests.get(
+        API + path,
+        headers={
+            'X-Orbit-Device-Token': TOKEN
+        }
+    )
+
+    try:
+
+        if r.status_code != 200:
+
+            raise RuntimeError(
+                'HTTP ' + str(r.status_code)
+            )
+
+        return r.json()
+
+    finally:
+
+        r.close()
+
+
+# ======================================
+# FLOOR PLAN DOWNLOAD
+# ======================================
+
+def load_map():
+
+    r = requests.get(
+        API + '/api/device/survey/floorplan.rgb565',
+        headers={
+            'X-Orbit-Device-Token': TOKEN
+        }
+    )
+
+    try:
+
+        if r.status_code != 200:
+
+            raise RuntimeError(
+                'Map HTTP ' + str(r.status_code)
+            )
+
+        view = memoryview(background)
+
+        offset = 0
+
+        while offset < len(view):
+
+            chunk = r.raw.read(
+                min(4096, len(view)-offset)
+            )
+
+            if not chunk:
+
+                raise RuntimeError('Incomplete map')
+
+            view[offset:offset+len(chunk)] = chunk
+
+            offset += len(chunk)
+
+    finally:
+
+        r.close()
+
+
+# ======================================
+# POINTS AND DIRECTIONAL ARROWS
+# ======================================
+
+def pos(p):
+
+    return (
+        round(p['x'] * 479),
+        round(p['y'] * 299)
+    )
+
+
+def dot(x, y, c, r=5):
+
+    for dy in range(-r, r+1):
+
+        n = int(math.sqrt(r*r-dy*dy))
+
+        fb.hline(
+            x-n,
+            y+dy,
+            n*2+1,
+            c
+        )
+
+
+def arrow(a, b):
+
+    x, y = a
+    u, v = b
+
+    fb.line(x, y, u, v, BLUE)
+
+    d = math.sqrt(
+        (u-x)**2 + (v-y)**2
+    )
+
+    if d > 18:
+
+        dx = (u-x)/d
+        dy = (v-y)/d
+
+        mx = (x+u)//2
+        my = (y+v)//2
+
+        for sign in (-1, 1):
+
+            fb.line(
+                mx,
+                my,
+                int(mx-9*dx+sign*5*dy),
+                int(my-9*dy-sign*5*dx),
+                BLUE
+            )
+
+
+def redraw():
+
+    memoryview(canvas)[:len(background)] = background
+
+    prev = None
+
+    # Draw survey path.
+
+    for p in points:
+
+        if p.get('measurement_count', 0):
+
+            q = pos(p)
+
+            if prev:
+
+                arrow(prev, q)
+
+            prev = q
+
+    # Draw saved survey points.
+
+    for p in points:
+
+        x, y = pos(p)
+
+        dot(
+            x,
+            y,
+            BLUE if p.get('measurement_count', 0)
+            else GRAY
+        )
+
+        fb.text(
+            p.get('label', ''),
+            min(x+8, 448),
+            max(0, min(y-4, 290)),
+            BLACK
+        )
+
+    # Draw currently selected position.
+
+    if selected:
+
+        dot(*pos(selected), RED, 7)
+
+    flush(0, 299)
+
+
+# ======================================
+# MANUAL SYNCHRONIZATION
+# WITH FLOOR PLAN CACHING
+# ======================================
+
+def sync(refresh_map=True):
+
+    global session, points, selected, ready
+    global map_revision, map_cached
+    global last_auto_sync
+
+    ready = False
+    selected = None
+
+    status('Synchronizing...')
+
+    connect()
+
+    meta = get_json('/api/device/survey')
+
+    if not meta.get('active'):
+
+        raise RuntimeError('No active survey')
+
+    new_session = meta['session_id']
+    new_revision = meta.get('floorplan_revision')
+
+    if (
+        refresh_map
+        or not map_cached
+        or session != new_session
+        or map_revision != new_revision
+    ):
+
+        print('Downloading floor plan...')
+
+        map_cached = False
+
+        load_map()
+
+        map_cached = True
+        map_revision = new_revision
+
+        print('Floor plan cached in RAM')
+
+    else:
+
+        print('Using cached floor plan')
+
+    session = new_session
+
+    print('Fetching survey points...')
+
+    points = get_json('/api/device/survey/points')
+
+    if isinstance(points, dict):
+
+        points = points['points']
+
+    print('Points received:', len(points))
+
+    redraw()
+
+    ready = True
+
+    last_auto_sync = time.ticks_ms()
+
+    status('Tap anywhere')
+
+
+# ======================================
+# AUTOMATIC POINT SYNCHRONIZATION
+# ======================================
+
+def auto_sync():
+
+    global points, selected, last_auto_sync
+    global ready, session, map_cached
+
+    now = time.ticks_ms()
+
+    if time.ticks_diff(
+        now, last_auto_sync
+    ) < AUTO_SYNC_MS:
+
+        return
+
+    last_auto_sync = now
+
+    if not wlan.isconnected():
+
+        return
+
+    try:
+
+        meta = get_json('/api/device/survey')
+
+        # Handle deactivated survey.
+
+        if not meta.get('active'):
+
+            if ready:
+
+                ready = False
+                selected = None
+                points = []
+                session = None
+                map_cached = False
+
+                fb.fill(BLACK)
+                flush(0, 299)
+
+                status('No active survey')
+
+            return
+
+        # Handle a newly activated survey
+        # or changed floor plan.
+
+        if (
+            not ready
+            or meta['session_id'] != session
+            or meta.get('floorplan_revision') != map_revision
+        ):
+
+            sync()
+            return
+
+        latest = get_json(
+            '/api/device/survey/points'
+        )
+
+        if isinstance(latest, dict):
+
+            latest = latest['points']
+
+        # Do nothing if points are unchanged.
+
+        if latest == points:
+
+            return
+
+        print('Automatic sync: points changed')
+
+        points = latest
+
+        # Update or remove a selected saved point
+        # if it has changed on the laptop.
+
+        if selected is not None:
+
+            pid = (
+                selected.get('id')
+                or selected.get('point_id')
+            )
+
+            if pid:
+
+                updated_selection = None
+
+                for p in points:
+
+                    current_id = (
+                        p.get('id')
+                        or p.get('point_id')
+                    )
+
+                    if current_id == pid:
+
+                        updated_selection = p
+                        break
+
+                selected = updated_selection
+
+        # Redraw from cached background.
+        # Deleted points and old arrows disappear.
+
+        redraw()
+
+        if selected:
+
+            status(
+                'Selected ' +
+                selected.get('label', 'NEW')
+            )
+
+        else:
+
+            status('Points updated')
+
+    except Exception as e:
+
+        print('Auto-sync error:', e)
+
+
+# ======================================
+# SELECT OR CREATE A POINT
+# ======================================
+
+def choose(x, y):
+
+    global selected
+
+    selected = None
+
+    for p in points:
+
+        u, v = pos(p)
+
+        if (x-u)**2 + (y-v)**2 <= 100:
+
+            selected = p
+            break
+
+    if selected is None:
+
+        selected = {
+            'x': x/479,
+            'y': y/299,
+            'label': 'NEW'
+        }
+
+    redraw()
+
+    status('Selected ' + selected['label'])
+
+
+# ======================================
+# REAL CSI NOISE FLOOR COLLECTION
+# ======================================
+
+def collect_noise():
+
+    noise_results = {}
+
+    enabled = False
+
+    try:
+
+        if not wlan.isconnected():
+
+            connect()
+
+        status('Measuring noise floor...')
+
+        wlan.csi_enable(buffer_size=32)
+
+        enabled = True
+
+        # Generate incoming Wi-Fi traffic.
+
+        try:
+
+            get_json('/api/device/survey')
+
+            get_json('/api/device/survey/points')
+
+        except Exception as e:
+
+            print('CSI traffic error:', e)
+
+        start = time.ticks_ms()
+
+        while time.ticks_diff(
+            time.ticks_ms(), start
+        ) < 1200:
+
+            packet = wlan.csi_read()
+
+            if packet is None:
+
+                time.sleep_ms(20)
+                continue
+
+            if len(packet) < 17:
+
+                continue
+
+            channel = packet[1]
+            noise = packet[16]
+
+            if not isinstance(channel, int):
+
+                continue
+
+            if not isinstance(noise, (int, float)):
+
+                continue
+
+            # Reject invalid noise values.
+
+            if not -120 <= noise <= -20:
+
+                continue
+
+            if not (
+                1 <= channel <= 14
+                or 32 <= channel <= 177
+            ):
+
+                continue
+
+            if channel not in noise_results:
+
+                noise_results[channel] = [0, 0]
+
+            noise_results[channel][0] += noise
+            noise_results[channel][1] += 1
+
+    except Exception as e:
+
+        print('CSI collection error:', e)
+
+    finally:
+
+        if enabled:
+
+            try:
+
+                if hasattr(wlan, 'csi_disable'):
+
+                    wlan.csi_disable()
+
+                else:
+
+                    wlan.csi_enable(0)
+
+            except Exception as e:
+
+                print('CSI disable error:', e)
+
+    averages = {}
+
+    for channel, values in noise_results.items():
+
+        total, count = values
+
+        if count > 0:
+
+            averages[channel] = total / count
+
+            print(
+                'Channel:', channel,
+                'Noise:', averages[channel],
+                'dBm',
+                'Samples:', count
+            )
+
+    if not averages:
+
+        print('No valid CSI noise samples received')
+
+    return averages
+
+
+# ======================================
+# THREE-PASS WIFI SCANNING
+# WITH NOISE FLOOR AND SNR
+# ======================================
+
+def scan():
+
+    results = {}
+
+    for i in range(3):
+
+        status('Scanning %d/3' % (i+1))
+
+        for ssid, bssid, ch, rssi, auth, hidden in wlan.scan():
+
+            if (
+                not (1 <= ch <= 14 or 32 <= ch <= 177)
+                or not -120 <= rssi <= 0
+            ):
+
+                continue
+
+            key = ':'.join(
+                '%02x' % b for b in bssid
+            )
+
+            if key not in results:
+
+                results[key] = [
+                    ssid.decode('utf-8', 'ignore'),
+                    ch,
+                    0,
+                    0
+                ]
+
+            results[key][2] += rssi
+            results[key][3] += 1
+
+        time.sleep_ms(250)
+
+    # Collect radio-reported noise floor.
+
+    noise_by_channel = collect_noise()
+
+    key = ''.join(
+        '%02x' % b for b in os.urandom(8)
+    )
+
+    readings = []
+
+    for bssid, (ssid, ch, total, n) in results.items():
+
+        freq = (
+            2484 if ch == 14
+            else (
+                2407 + 5*ch if ch < 14
+                else 5000 + 5*ch
+            )
+        )
+
+        avg_rssi = total / n
+
+        reading = {
+
+            'measurement_id':
+                'c5-' + key + '-' + str(len(readings)),
+
+            'ssid': ssid[:32],
+
+            'bssid': bssid,
+
+            'channel': ch,
+
+            'band':
+                '2.4GHz' if ch <= 14 else '5GHz',
+
+            'frequency_mhz': freq,
+
+            'rssi_dbm': avg_rssi,
+
+            'rssi_sample_count': n,
+
+            'noise_validated': False
+
+        }
+
+        # Match measured noise to the correct channel.
+
+        if ch in noise_by_channel:
+
+            noise = round(
+                noise_by_channel[ch], 1
+            )
+
+            snr = round(
+                avg_rssi - noise, 1
+            )
+
+            reading['noise_dbm'] = noise
+
+            reading['snr_db'] = snr
+
+            print(
+                ssid,
+                bssid,
+                'RSSI:', round(avg_rssi, 1),
+                'Noise:', noise,
+                'SNR:', snr
+            )
+
+        readings.append(reading)
+
+    print(
+        'Channels:',
+        [r['channel'] for r in readings]
+    )
+
+    print(
+        'Readings with noise and SNR:',
+        sum(
+            1 for r in readings
+            if 'snr_db' in r
+        ),
+        '/',
+        len(readings)
+    )
+
+    return readings
+
+
+# ======================================
+# CAPTURE AND UPLOAD
+# ======================================
+
+def capture():
+
+    if not ready or selected is None:
+
+        status('Tap a location first')
+
+        return
+
+    readings = scan()
+
+    if not readings:
+
+        raise RuntimeError('No APs detected')
+
+    connect()
+
+    status('Uploading...')
+
+    pid = (
+        selected.get('id')
+        or selected.get('point_id')
+    )
+
+    assignment = (
+        {'point_id': pid}
+        if pid
+        else {
+            'x': selected['x'],
+            'y': selected['y']
+        }
+    )
+
+    payload = {
+
+        'schema_version': 1,
+
+        'session_id': session,
+
+        'source': 'device',
+
+        'assignment': assignment,
+
+        'device': {
+
+            'device_id': 'orbit-esp32-c5-01',
+
+            'firmware': 'micropython-test',
+
+            'uptime_ms': time.ticks_ms()
+
+        },
+
+        'readings': readings
+
+    }
+
+    r = requests.post(
+        API + '/api/measurements',
+        json=payload
+    )
+
+    try:
+
+        print(
+            'Upload',
+            r.status_code,
+            r.text
+        )
+
+        if r.status_code not in (200, 201):
+
+            raise RuntimeError(
+                'Upload HTTP ' + str(r.status_code)
+            )
+
+    finally:
+
+        r.close()
+
+    status('Saved to laptop')
+
+    # Reuse cached floor plan.
+
+    try:
+
+        sync(False)
+
+        status('Saved - tap next point')
+
+    except Exception as e:
+
+        print('Saved, but sync failed:', e)
+
+        status('Saved - press SYNC')
+
+
+# ======================================
+# STARTUP
+# ======================================
+
+init_display()
+
+fb.fill(BLACK)
+
+status('ORBIT starting')
+
+try:
+
+    sync()
+
+except Exception as e:
+
+    print(e)
+
+    status(str(e))
+
+
+# ======================================
+# MAIN TOUCHSCREEN LOOP
+# WITH AUTOMATIC SYNCHRONIZATION
+# ======================================
+
+held = False
+
+while True:
+
+    try:
+
+        t = touch()
+
+        if t is not None and not held:
+
+            held = True
+
+            x, y = t
+
+            # CAPTURE button.
+
+            if y >= 300 and x >= 360:
+
+                capture()
+
+                last_auto_sync = time.ticks_ms()
+
+            # Manual SYNC button.
+
+            elif y >= 300 and x >= 282:
+
+                sync()
+
+                last_auto_sync = time.ticks_ms()
+
+            # Select anywhere on the map.
+
+            elif y < 300 and ready:
+
+                choose(x, y)
+
+        elif t is None:
+
+            held = False
+
+        # Automatic sync while touchscreen is idle.
+
+        if t is None and not held:
+
+            auto_sync()
+
+    except Exception as e:
+
+        print(e)
+
+        status(str(e))
+
+    time.sleep_ms(60)
