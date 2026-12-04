@@ -1,3 +1,5 @@
+import io
+import csv
 from app import db as dbmod
 from tests.conftest import png_bytes, reading
 
@@ -275,6 +277,19 @@ def test_csv_export(client, survey):
     ]:
         assert f in header
     assert "noise_validated" not in header
+
+
+def test_csv_export_anonymizes_network_identifiers_by_default(client, survey):
+    p = add_point(client, survey["id"])
+    client.post(f"/api/sessions/{survey['id']}/points/{p['id']}/demo-measurements")
+    raw = client.get(f"/api/sessions/{survey['id']}/export.csv?anonymize=false").text
+    anon = client.get(f"/api/sessions/{survey['id']}/export.csv").text
+    assert "02:0D:E0" in raw
+    assert "02:0D:E0" not in anon
+    rows = list(csv.DictReader(io.StringIO(anon)))
+    assert rows and all(r["bssid"].startswith("AP-") for r in rows)
+    # same access point keeps the same alias, so coverage can still be analysed
+    assert len({r["bssid"] for r in rows}) == len({r["bssid"] for r in csv.DictReader(io.StringIO(raw))})
 
 
 def test_data_persists_across_restart(client, survey):
