@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import math
 import uuid
@@ -238,8 +239,17 @@ CSV_FIELDS = [
 ]
 
 
+def _pseudonym(prefix: str, value: str, salt: str) -> str:
+    """Stable short alias for a network identifier, so the same AP keeps the same alias within a session export."""
+    if not value:
+        return ""
+    digest = hashlib.sha256(f"{salt}:{value.strip().lower()}".encode()).hexdigest()
+    return f"{prefix}-{digest[:8]}"
+
+
 @router.get("/{session_id}/export.csv")
-def export_csv(session_id: str, db: Session = Depends(get_db)):
+def export_csv(session_id: str, anonymize: bool = True, db: Session = Depends(get_db)):
+    """Export readings as CSV. Third-party SSIDs/BSSIDs are replaced by stable aliases unless anonymize=false."""
     s = get_session_or_404(db, session_id)
     rows = db.exec(
         select(Measurement, SurveyPoint)
@@ -260,8 +270,8 @@ def export_csv(session_id: str, db: Session = Depends(get_db)):
                 "point_label": p.label,
                 "x_coordinate": f"{p.x:.6f}",
                 "y_coordinate": f"{p.y:.6f}",
-                "ssid": m.ssid,
-                "bssid": m.bssid,
+                "ssid": _pseudonym("SSID", m.ssid, session_id) if anonymize else m.ssid,
+                "bssid": _pseudonym("AP", m.bssid, session_id) if anonymize else m.bssid,
                 "band": m.band,
                 "rssi_dbm": m.rssi_dbm,
                 "frequency_mhz": m.frequency_mhz,
